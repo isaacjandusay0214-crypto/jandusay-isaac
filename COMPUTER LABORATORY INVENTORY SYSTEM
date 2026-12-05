@@ -1,0 +1,1204 @@
+// ============================================================================
+//  COMPUTER LABORATORY INVENTORY SYSTEM
+//  Language        : C# (.NET 8 console app)
+//  Data Structures : Custom Singly Linked List (storage) + Custom Linked Stack (undo)
+//  Lab             : 34 workstations, each needing a PC, Monitor, Keyboard and Mouse
+//  Features        : CRUD, search, seat layout, shortage detection, bulk add,
+//                    undo, error handling, local text file as database
+// ============================================================================
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace ComLabInventory
+{
+    // ------------------------------------------------------------------------
+    //  LAB SETTINGS
+    // ------------------------------------------------------------------------
+    public enum ItemKind { Pc = 0, Monitor = 1, Keyboard = 2, Mouse = 3, Other = 4 }
+
+    public static class Lab
+    {
+        public const string Name = "ComLab 1";
+        public const int Seats = 34;
+        public const int Rows = 5;
+        public const int Cols = 7;
+
+        public static readonly ItemKind[] Required =
+            { ItemKind.Pc, ItemKind.Monitor, ItemKind.Keyboard, ItemKind.Mouse };
+
+        public static bool IsSeat(int row, int col)
+        {
+            return row >= 1 && row <= Rows && col >= 1 && col <= Cols && SeatNo(row, col) <= Seats;
+        }
+
+        public static int SeatNo(int row, int col)
+        {
+            return (row - 1) * Cols + col;
+        }
+
+        public static string Label(ItemKind k)
+        {
+            switch (k)
+            {
+                case ItemKind.Pc: return "Desktop PC";
+                case ItemKind.Monitor: return "Monitor";
+                case ItemKind.Keyboard: return "Keyboard";
+                case ItemKind.Mouse: return "Mouse";
+                default: return "Other";
+            }
+        }
+
+        public static char Letter(ItemKind k)
+        {
+            switch (k)
+            {
+                case ItemKind.Pc: return 'P';
+                case ItemKind.Monitor: return 'M';
+                case ItemKind.Keyboard: return 'K';
+                default: return 'U';
+            }
+        }
+
+        public static string Prefix(ItemKind k)
+        {
+            switch (k)
+            {
+                case ItemKind.Pc: return "PC";
+                case ItemKind.Monitor: return "MON";
+                case ItemKind.Keyboard: return "KB";
+                case ItemKind.Mouse: return "MS";
+                default: return "EQ";
+            }
+        }
+
+        public static ItemKind Classify(string type)
+        {
+            if (string.IsNullOrWhiteSpace(type)) return ItemKind.Other;
+            string t = type.ToLowerInvariant();
+            if (t.Contains("monitor") || t.Contains("display") || t.Contains("screen")) return ItemKind.Monitor;
+            if (t.Contains("keyboard")) return ItemKind.Keyboard;
+            if (t.Contains("mouse") || t.Contains("mice")) return ItemKind.Mouse;
+            if (t.Contains("pc") || t.Contains("desktop") || t.Contains("computer") ||
+                t.Contains("cpu") || t.Contains("system unit")) return ItemKind.Pc;
+            return ItemKind.Other;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    //  DATA STRUCTURE 1: Singly Linked List
+    // ------------------------------------------------------------------------
+    //Single Linked List = Each node points to the next node only.
+    public class Node
+    {
+        public Equipment Data;
+        public Node Next;
+
+        public Node(Equipment data)
+        {
+            Data = data;
+            Next = null;
+        }
+    }
+
+    public class SinglyLinkedList : IEnumerable<Equipment>
+    {
+        private Node first;
+        private Node tail;
+        public int Count { get; private set; }
+        public Node First { get { return first; } }
+
+        public void AddLast(Equipment value)
+        {
+            Node newNode = new Node(value);
+            if (first == null)
+            {
+                first = newNode;
+                tail = newNode;
+            }
+            else
+            {
+                tail.Next = newNode;
+                tail = newNode;
+            }
+            Count++;
+        }
+
+        public bool Remove(Predicate<Equipment> match)
+        {
+            Node previous = null;
+            Node current = first;
+
+            while (current != null)
+            {
+                if (match(current.Data))
+                {
+                    if (previous == null) first = current.Next;
+                    else previous.Next = current.Next;
+
+                    if (current == tail) tail = previous;
+                    Count--;
+                    return true;
+                }
+                previous = current;
+                current = current.Next;
+            }
+            return false;
+        }
+
+        public void Clear()
+        {
+            first = null;
+            tail = null;
+            Count = 0;
+        }
+
+        public IEnumerator<Equipment> GetEnumerator()
+        {
+            Node current = first;
+            while (current != null)
+            {
+                yield return current.Data;
+                current = current.Next;
+            }
+        }
+        IEnumerator IEnumerable.GetEnumerator() { return GetEnumerator(); }
+    }
+
+    // ------------------------------------------------------------------------
+    //  DATA STRUCTURE 2: Linked Stack (undo)
+    // ------------------------------------------------------------------------
+    public class StackNode
+    {
+        public UndoAction Data;
+        public StackNode Next;
+
+        public StackNode(UndoAction data)
+        {
+            Data = data;
+            Next = null;
+        }
+    }
+
+    public class LinkedStack
+    {
+        private StackNode top;
+        public int Count { get; private set; }
+        public bool IsEmpty { get { return top == null; } }
+
+        public void Push(UndoAction value)
+        {
+            StackNode newNode = new StackNode(value);
+            newNode.Next = top;
+            top = newNode;
+            Count++;
+        }
+
+        public bool TryPop(out UndoAction value)
+        {
+            if (top == null) { value = null; return false; }
+            value = top.Data;
+            top = top.Next;
+            Count--;
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    //  MODEL
+    // ------------------------------------------------------------------------
+    public class Equipment
+    {
+        public string AssetTag { get; set; }
+        public string Type { get; set; }
+        public string Brand { get; set; }
+        public string Model { get; set; }
+        public string Specs { get; set; }
+        public string Status { get; set; }
+        public int Row { get; set; }
+        public int Col { get; set; }
+
+        public ItemKind Kind { get { return Lab.Classify(Type); } }
+
+        public Equipment Clone()
+        {
+            return (Equipment)MemberwiseClone();
+        }
+
+        public void CopyFrom(Equipment o)
+        {
+            Type = o.Type; Brand = o.Brand; Model = o.Model; Specs = o.Specs;
+            Status = o.Status; Row = o.Row; Col = o.Col;
+        }
+
+        public string ToLine()
+        {
+            return string.Join("|", AssetTag, Type, Brand, Model, Specs, Status, Row, Col);
+        }
+
+        public static bool TryParse(string line, out Equipment eq)
+        {
+            eq = null;
+            if (string.IsNullOrWhiteSpace(line)) return false;
+            string[] p = line.Split('|');
+            if (p.Length != 8) return false;
+            int r, c;
+            if (!int.TryParse(p[6], out r) || !int.TryParse(p[7], out c)) return false;
+            if (p[0].Trim().Length == 0) return false;
+            eq = new Equipment
+            {
+                AssetTag = p[0].Trim(), Type = p[1], Brand = p[2], Model = p[3],
+                Specs = p[4], Status = p[5], Row = r, Col = c
+            };
+            return true;
+        }
+    }
+
+    public class UndoAction
+    {
+        public string Operation;        // ADD, BULK, UPDATE, DELETE
+        public Equipment Before;
+        public string Tag;
+        public List<string> Tags;
+    }
+
+    public class StockRow
+    {
+        public ItemKind Kind;
+        public int Required;
+        public int Working;
+        public int Defective;
+        public int Repair;
+
+        public int Short { get { return Math.Max(0, Required - Working); } }
+        public int Repairable { get { return Math.Min(Short, Defective + Repair); } }
+        public int ToBuy { get { return Short - Repairable; } }
+    }
+
+    // ------------------------------------------------------------------------
+    //  INVENTORY MANAGER
+    // ------------------------------------------------------------------------
+    public class InventoryManager
+    {
+        public static readonly string[] Statuses = { "Working", "Defective", "Under Repair" };
+
+        private readonly SinglyLinkedList list = new SinglyLinkedList();
+        private readonly Dictionary<string, Equipment> index =
+            new Dictionary<string, Equipment>(StringComparer.OrdinalIgnoreCase);
+        private readonly LinkedStack undo = new LinkedStack();
+        private readonly string filePath;
+
+        public InventoryManager(string path) { filePath = path; }
+
+        public int Count { get { return list.Count; } }
+        public int UndoCount { get { return undo.Count; } }
+        public IEnumerable<Equipment> All { get { return list; } }
+
+        // ---------------- FILE HANDLING ----------------
+        public int Load()
+        {
+            list.Clear(); index.Clear();
+            string dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (!File.Exists(filePath)) { Save(); return 0; }
+
+            int bad = 0;
+            foreach (string line in File.ReadAllLines(filePath, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#")) continue;
+                Equipment eq;
+                if (Equipment.TryParse(line, out eq) && !index.ContainsKey(eq.AssetTag))
+                { list.AddLast(eq); index[eq.AssetTag] = eq; }
+                else bad++;
+            }
+            return bad;
+        }
+
+        public void Save()
+        {
+            string dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = filePath + ".tmp";
+            var sb = new StringBuilder();
+            sb.AppendLine("# AssetTag|Type|Brand|Model|Specs|Status|Row|Col");
+            Node current = list.First;
+            while (current != null)
+            {
+                sb.AppendLine(current.Data.ToLine());
+                current = current.Next;
+            }
+            File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+            File.Copy(tmp, filePath, true);
+            File.Delete(tmp);
+        }
+
+        // ---------------- CREATE ----------------
+        public void Create(Equipment eq)
+        {
+            AddChecked(eq);
+            undo.Push(new UndoAction { Operation = "ADD", Tag = eq.AssetTag });
+            Save();
+        }
+
+        public void CreateMany(List<Equipment> items)
+        {
+            var added = new List<string>();
+            try
+            {
+                foreach (var eq in items)
+                {
+                    AddChecked(eq);
+                    added.Add(eq.AssetTag);
+                }
+            }
+            catch
+            {
+                foreach (string tag in added) RemoveByTag(tag);
+                throw;
+            }
+            undo.Push(new UndoAction { Operation = "BULK", Tags = added });
+            Save();
+        }
+
+        private void AddChecked(Equipment eq)
+        {
+            if (index.ContainsKey(eq.AssetTag))
+                throw new InvalidOperationException("Asset tag '" + eq.AssetTag + "' already exists.");
+            CheckSeat(eq, null);
+            list.AddLast(eq);
+            index[eq.AssetTag] = eq;
+        }
+
+        private void CheckSeat(Equipment eq, Equipment ignore)
+        {
+            if (eq.Row == 0 && eq.Col == 0) return;
+            if (!Lab.IsSeat(eq.Row, eq.Col))
+                throw new InvalidOperationException("Seat R" + eq.Row + "-C" + eq.Col + " does not exist (the lab has " + Lab.Seats + " seats).");
+            if (!IsSlotFree(eq.Row, eq.Col, ignore, eq.Kind))
+                throw new InvalidOperationException("Seat R" + eq.Row + "-C" + eq.Col + " already has a " + Lab.Label(eq.Kind) + ".");
+        }
+
+        public string NextTag(string prefix, ref int counter)
+        {
+            string tag;
+            do
+            {
+                counter++;
+                tag = prefix + "-" + counter.ToString("000");
+            } while (index.ContainsKey(tag));
+            return tag;
+        }
+
+        // ---------------- RETRIEVE ----------------
+        public Equipment Get(string tag)
+        {
+            Equipment eq;
+            return index.TryGetValue(tag, out eq) ? eq : null;
+        }
+
+        public List<Equipment> Search(string keyword)
+        {
+            var results = new List<Equipment>();
+            Node current = list.First;
+            while (current != null)
+            {
+                Equipment e = current.Data;
+                if (Has(e.AssetTag, keyword) || Has(e.Type, keyword) || Has(e.Brand, keyword) ||
+                    Has(e.Model, keyword) || Has(e.Specs, keyword) || Has(e.Status, keyword))
+                    results.Add(e);
+                current = current.Next;
+            }
+            return results;
+        }
+
+        private static bool Has(string s, string k)
+        {
+            return s != null && s.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public List<Equipment> ItemsAt(int row, int col)
+        {
+            var result = new List<Equipment>();
+            Node current = list.First;
+            while (current != null)
+            {
+                if (current.Data.Row == row && current.Data.Col == col) result.Add(current.Data);
+                current = current.Next;
+            }
+            return result;
+        }
+
+        // ---------------- UPDATE ----------------
+        public void Update(string tag, Equipment newValues)
+        {
+            Equipment cur = Get(tag);
+            if (cur == null) throw new KeyNotFoundException("Asset tag '" + tag + "' not found.");
+            CheckSeat(newValues, cur);
+            undo.Push(new UndoAction { Operation = "UPDATE", Tag = cur.AssetTag, Before = cur.Clone() });
+            cur.CopyFrom(newValues);
+            Save();
+        }
+
+        // ---------------- DELETE ----------------
+        public void Delete(string tag)
+        {
+            Equipment cur = Get(tag);
+            if (cur == null) throw new KeyNotFoundException("Asset tag '" + tag + "' not found.");
+            undo.Push(new UndoAction { Operation = "DELETE", Tag = cur.AssetTag, Before = cur.Clone() });
+            RemoveByTag(cur.AssetTag);
+            Save();
+        }
+
+        private void RemoveByTag(string tag)
+        {
+            Equipment cur = Get(tag);
+            if (cur == null) return;
+            list.Remove(e => ReferenceEquals(e, cur));
+            index.Remove(tag);
+        }
+
+        // ---------------- UNDO ----------------
+        public string Undo()
+        {
+            UndoAction a;
+            if (!undo.TryPop(out a)) throw new InvalidOperationException("Nothing to undo.");
+            string msg;
+            switch (a.Operation)
+            {
+                case "ADD":
+                    RemoveByTag(a.Tag);
+                    msg = "Undid ADD of " + a.Tag + ".";
+                    break;
+                case "BULK":
+                    foreach (string t in a.Tags) RemoveByTag(t);
+                    msg = "Undid bulk add of " + a.Tags.Count + " item(s).";
+                    break;
+                case "UPDATE":
+                    var upd = Get(a.Tag);
+                    if (upd != null)
+                    {
+                        if (!IsSlotFree(a.Before.Row, a.Before.Col, upd, a.Before.Kind)) { a.Before.Row = 0; a.Before.Col = 0; }
+                        upd.CopyFrom(a.Before);
+                    }
+                    msg = "Undid UPDATE of " + a.Tag + ".";
+                    break;
+                default:
+                    var restored = a.Before;
+                    if (!IsSlotFree(restored.Row, restored.Col, null, restored.Kind)) { restored.Row = 0; restored.Col = 0; }
+                    list.AddLast(restored);
+                    index[restored.AssetTag] = restored;
+                    msg = "Undid DELETE of " + a.Tag + " (record restored).";
+                    break;
+            }
+            Save();
+            return msg;
+        }
+
+        // ---------------- SEATS ----------------
+        public bool IsSlotFree(int row, int col, Equipment ignore, ItemKind kind)
+        {
+            if (row == 0 && col == 0) return true;
+            if (!Lab.IsSeat(row, col)) return false;
+            if (kind == ItemKind.Other) return true;
+            Node current = list.First;
+            while (current != null)
+            {
+                Equipment e = current.Data;
+                if (!ReferenceEquals(e, ignore) && e.Row == row && e.Col == col && e.Kind == kind) return false;
+                current = current.Next;
+            }
+            return true;
+        }
+
+        private static int Rank(Equipment e)
+        {
+            if (e.Status == "Working") return 0;
+            if (e.Status == "Under Repair") return 1;
+            return 2;
+        }
+
+        public Equipment[,,] BuildGrid()
+        {
+            var grid = new Equipment[Lab.Rows + 1, Lab.Cols + 1, Lab.Required.Length];
+            foreach (var e in list)
+            {
+                if (e.Kind == ItemKind.Other || !Lab.IsSeat(e.Row, e.Col)) continue;
+                int k = (int)e.Kind;
+                Equipment held = grid[e.Row, e.Col, k];
+                if (held == null || Rank(e) < Rank(held)) grid[e.Row, e.Col, k] = e;
+            }
+            return grid;
+        }
+
+        public List<int[]> SeatsLacking(ItemKind kind)
+        {
+            var result = new List<int[]>();
+            if (kind == ItemKind.Other) return result;
+            var grid = BuildGrid();
+            for (int r = 1; r <= Lab.Rows; r++)
+                for (int c = 1; c <= Lab.Cols; c++)
+                    if (Lab.IsSeat(r, c) && grid[r, c, (int)kind] == null)
+                        result.Add(new[] { r, c });
+            return result;
+        }
+
+        // ---------------- SHORTAGE DETECTION ----------------
+        public List<StockRow> Stock()
+        {
+            var rows = new List<StockRow>();
+            foreach (ItemKind k in Lab.Required)
+                rows.Add(new StockRow { Kind = k, Required = Lab.Seats });
+
+            foreach (var e in list)
+            {
+                if (e.Kind == ItemKind.Other) continue;
+                StockRow row = rows[(int)e.Kind];
+                if (e.Status == "Working") row.Working++;
+                else if (e.Status == "Under Repair") row.Repair++;
+                else row.Defective++;
+            }
+            return rows;
+        }
+
+        public string ShortageText()
+        {
+            var parts = new List<string>();
+            foreach (var row in Stock())
+                if (row.Short > 0) parts.Add(Lab.Label(row.Kind) + " short by " + row.Short);
+            return parts.Count == 0 ? null : string.Join(", ", parts);
+        }
+
+        public List<string> SeatIssues(out int readySeats)
+        {
+            var grid = BuildGrid();
+            var issues = new List<string>();
+            readySeats = 0;
+            for (int r = 1; r <= Lab.Rows; r++)
+            {
+                for (int c = 1; c <= Lab.Cols; c++)
+                {
+                    if (!Lab.IsSeat(r, c)) continue;
+                    var parts = new List<string>();
+                    foreach (ItemKind k in Lab.Required)
+                    {
+                        Equipment e = grid[r, c, (int)k];
+                        if (e == null) parts.Add("no " + Lab.Label(k));
+                        else if (e.Status != "Working") parts.Add(Lab.Label(k) + " is " + e.Status.ToLower());
+                    }
+                    if (parts.Count == 0) readySeats++;
+                    else issues.Add("Seat " + Lab.SeatNo(r, c).ToString().PadLeft(2) + " (R" + r + "-C" + c + "): " + string.Join(", ", parts));
+                }
+            }
+            return issues;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    //  USER INTERFACE
+    // ------------------------------------------------------------------------
+    public static class UI
+    {
+        public static void Clear()
+        {
+            try { Console.Clear(); } catch (IOException) { }
+        }
+
+        public static void Banner(string title)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine("==============================================================");
+            Console.WriteLine("   COMPUTER LABORATORY INVENTORY SYSTEM  -  " + title);
+            Console.WriteLine("==============================================================");
+            Console.ResetColor();
+        }
+
+        public static void Info(string m) { Msg(m, ConsoleColor.Green); }
+        public static void Warn(string m) { Msg(m, ConsoleColor.Yellow); }
+        public static void Error(string m) { Msg("[ERROR] " + m, ConsoleColor.Red); }
+        public static void Alert(string m) { Msg(m, ConsoleColor.Red); }
+        private static void Msg(string m, ConsoleColor c)
+        {
+            Console.ForegroundColor = c; Console.WriteLine(m); Console.ResetColor();
+        }
+
+        public static void Pause()
+        {
+            Console.WriteLine();
+            Console.Write("Press ENTER to continue...");
+            Console.ReadLine();
+        }
+
+        public static string ReadText(string prompt, int maxLen, bool allowEmpty = false)
+        {
+            while (true)
+            {
+                Console.Write(prompt);
+                string s = Console.ReadLine();
+                if (s == null) s = "";
+                s = s.Replace("|", "/").Trim();
+                if (s.Length == 0 && !allowEmpty) { Warn("This field cannot be empty."); continue; }
+                if (s.Length > maxLen) { Warn("Maximum of " + maxLen + " characters."); continue; }
+                return s;
+            }
+        }
+
+        public static int ReadInt(string prompt, int min, int max)
+        {
+            while (true)
+            {
+                Console.Write(prompt);
+                int n;
+                if (int.TryParse(Console.ReadLine(), out n) && n >= min && n <= max) return n;
+                Warn("Please enter a whole number from " + min + " to " + max + ".");
+            }
+        }
+
+        public static string ReadStatus(string keep)
+        {
+            for (int i = 0; i < InventoryManager.Statuses.Length; i++)
+                Console.WriteLine("   [" + (i + 1) + "] " + InventoryManager.Statuses[i]);
+            while (true)
+            {
+                Console.Write("Status" + (keep != null ? " [" + keep + "]" : "") + ": ");
+                string s = (Console.ReadLine() ?? "").Trim();
+                if (s.Length == 0 && keep != null) return keep;
+                int n;
+                if (int.TryParse(s, out n) && n >= 1 && n <= InventoryManager.Statuses.Length)
+                    return InventoryManager.Statuses[n - 1];
+                Warn("Choose 1 to " + InventoryManager.Statuses.Length + ".");
+            }
+        }
+
+        public static string ReadKind(string keep)
+        {
+            for (int i = 0; i < Lab.Required.Length; i++)
+                Console.WriteLine("   [" + (i + 1) + "] " + Lab.Label(Lab.Required[i]));
+            Console.WriteLine("   [5] Other (printer, router, projector...)");
+            while (true)
+            {
+                Console.Write("Type" + (keep != null ? " [" + keep + "]" : "") + ": ");
+                string s = (Console.ReadLine() ?? "").Trim();
+                if (s.Length == 0 && keep != null) return keep;
+                int n;
+                if (int.TryParse(s, out n))
+                {
+                    if (n >= 1 && n <= Lab.Required.Length) return Lab.Label(Lab.Required[n - 1]);
+                    if (n == 5) return ReadText("Describe the equipment type: ", 20);
+                }
+                Warn("Choose 1 to 5.");
+            }
+        }
+
+        public static bool Confirm(string q)
+        {
+            while (true)
+            {
+                Console.Write(q + " (Y/N): ");
+                string s = (Console.ReadLine() ?? "").Trim().ToUpper();
+                if (s == "Y") return true;
+                if (s == "N") return false;
+            }
+        }
+
+        public static ConsoleColor StatusColor(string status)
+        {
+            switch (status)
+            {
+                case "Working": return ConsoleColor.Green;
+                case "Defective": return ConsoleColor.Red;
+                case "Under Repair": return ConsoleColor.Yellow;
+                default: return ConsoleColor.Gray;
+            }
+        }
+
+        // ---------------- LAYOUT ----------------
+        public static void DrawLayout(InventoryManager mgr)
+        {
+            Equipment[,,] grid = mgr.BuildGrid();
+            int R = Lab.Rows, C = Lab.Cols;
+
+            Console.WriteLine();
+            Console.ForegroundColor = ConsoleColor.White;
+            Console.WriteLine("      +-----------------------------------------------------------+");
+            Console.WriteLine("      |        WHITEBOARD  /  INSTRUCTOR'S TABLE  (Front)         |");
+            Console.WriteLine("      +-----------------------------------------------------------+");
+            Console.ResetColor();
+            Console.WriteLine();
+
+            Console.Write("      ");
+            for (int c = 1; c <= C; c++)
+            {
+                Console.Write((" C" + c).PadRight(8));
+                if (c == C / 2) Console.Write("   ");
+            }
+            Console.WriteLine();
+
+            for (int r = 1; r <= R; r++)
+            {
+                Console.Write("  " + ("R" + r).PadRight(4));
+                for (int c = 1; c <= C; c++)
+                {
+                    if (!Lab.IsSeat(r, c))
+                    {
+                        Console.Write(new string(' ', 8));
+                    }
+                    else
+                    {
+                        Console.Write("[");
+                        foreach (ItemKind k in Lab.Required)
+                        {
+                            Equipment e = grid[r, c, (int)k];
+                            if (e == null)
+                            {
+                                Console.ForegroundColor = ConsoleColor.DarkGray;
+                                Console.Write("-");
+                            }
+                            else
+                            {
+                                Console.ForegroundColor = StatusColor(e.Status);
+                                Console.Write(Lab.Letter(k));
+                            }
+                            Console.ResetColor();
+                        }
+                        Console.Write("]  ");
+                    }
+                    if (c == C / 2) Console.Write("   ");
+                }
+                Console.WriteLine();
+                Console.WriteLine();
+            }
+
+            Console.WriteLine("                         [ DOOR / ENTRANCE ]");
+            Console.WriteLine();
+            Console.WriteLine("  P = Desktop PC   M = Monitor   K = Keyboard   U = Mouse");
+            Console.Write("  Legend: ");
+            Console.ForegroundColor = ConsoleColor.Green; Console.Write("Working  ");
+            Console.ForegroundColor = ConsoleColor.Yellow; Console.Write("Under Repair  ");
+            Console.ForegroundColor = ConsoleColor.Red; Console.Write("Defective  ");
+            Console.ForegroundColor = ConsoleColor.DarkGray; Console.WriteLine("-  Missing");
+            Console.ResetColor();
+        }
+
+        // ---------------- SHORTAGE REPORT ----------------
+        public static void PrintShortageReport(InventoryManager mgr)
+        {
+            Console.WriteLine("  Each of the " + Lab.Seats + " workstations needs 1 PC, 1 Monitor, 1 Keyboard and 1 Mouse.");
+            Console.WriteLine();
+            Console.WriteLine("  {0,-12} {1,7} {2,8} {3,10} {4,13} {5,7}   {6}",
+                "ITEM", "NEEDED", "WORKING", "DEFECTIVE", "UNDER REPAIR", "SHORT", "STATUS");
+            Console.WriteLine("  " + new string('-', 78));
+
+            var rows = mgr.Stock();
+            foreach (var row in rows)
+            {
+                bool ok = row.Short == 0;
+                Console.ForegroundColor = ok ? ConsoleColor.Green : ConsoleColor.Red;
+                Console.WriteLine("  {0,-12} {1,7} {2,8} {3,10} {4,13} {5,7}   {6}",
+                    Lab.Label(row.Kind), row.Required, row.Working, row.Defective, row.Repair,
+                    row.Short, ok ? "OK" : "INSUFFICIENT");
+                Console.ResetColor();
+            }
+
+            Console.WriteLine();
+            bool anyShort = false;
+            foreach (var row in rows)
+            {
+                if (row.Short == 0) continue;
+                anyShort = true;
+                string action = "";
+                if (row.Repairable > 0) action += "repair " + row.Repairable + " unit(s)";
+                if (row.ToBuy > 0) action += (action.Length > 0 ? ", " : "") + "buy " + row.ToBuy;
+                Alert("  ! " + Lab.Label(row.Kind) + ": " + row.Short + " short  ->  " + action);
+            }
+            if (!anyShort) Info("  Equipment count is complete for all " + Lab.Seats + " workstations.");
+
+            int ready;
+            List<string> issues = mgr.SeatIssues(out ready);
+            Console.WriteLine();
+            Console.WriteLine("  Workstations fully ready: " + ready + " / " + Lab.Seats);
+            if (issues.Count > 0)
+            {
+                Console.WriteLine();
+                Warn("  Seats that are incomplete or have faulty equipment:");
+                foreach (string line in issues) Console.WriteLine("   " + line);
+            }
+        }
+
+        // ---------------- TABLES ----------------
+        public static void PrintTable(IEnumerable<Equipment> items)
+        {
+            Console.WriteLine("{0,-10} {1,-12} {2,-10} {3,-12} {4,-22} {5,-13} {6}",
+                "ASSET TAG", "TYPE", "BRAND", "MODEL", "SPECS", "STATUS", "SEAT");
+            Console.WriteLine(new string('-', 92));
+            int n = 0;
+            foreach (var e in items)
+            {
+                Console.ForegroundColor = StatusColor(e.Status);
+                Console.WriteLine("{0,-10} {1,-12} {2,-10} {3,-12} {4,-22} {5,-13} {6}",
+                    Cut(e.AssetTag, 10), Cut(e.Type, 12), Cut(e.Brand, 10), Cut(e.Model, 12),
+                    Cut(e.Specs, 22), e.Status, SeatText(e));
+                Console.ResetColor();
+                n++;
+            }
+            if (n == 0) Console.WriteLine("(no records)");
+            else Console.WriteLine("\nTotal: " + n + " record(s)");
+        }
+
+        public static string SeatText(Equipment e)
+        {
+            return (e.Row == 0 && e.Col == 0) ? "Unassigned" : "R" + e.Row + "-C" + e.Col;
+        }
+
+        private static string Cut(string s, int n)
+        {
+            if (s == null) return "";
+            return s.Length <= n ? s : s.Substring(0, n - 1) + "~";
+        }
+
+        public static void PrintDetails(Equipment e)
+        {
+            Console.WriteLine("  Asset Tag : " + e.AssetTag);
+            Console.WriteLine("  Type      : " + e.Type);
+            Console.WriteLine("  Brand     : " + e.Brand);
+            Console.WriteLine("  Model     : " + e.Model);
+            Console.WriteLine("  Specs     : " + e.Specs);
+            Console.WriteLine("  Status    : " + e.Status);
+            Console.WriteLine("  Seat      : " + SeatText(e));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    //  PROGRAM
+    // ------------------------------------------------------------------------
+    public class Program
+    {
+        private static InventoryManager mgr;
+
+        public static void Main()
+        {
+            Console.Title = Lab.Name + " Inventory System";
+            string path = Path.Combine(AppContext.BaseDirectory, "Data", "comlab1_inventory.txt");
+            mgr = new InventoryManager(path);
+
+            try
+            {
+                int bad = mgr.Load();
+                if (bad > 0) { UI.Warn(bad + " corrupt/duplicate line(s) in the database were skipped."); UI.Pause(); }
+            }
+            catch (Exception ex)
+            {
+                UI.Error("Could not load database: " + ex.Message);
+                UI.Warn("Starting with an empty inventory.");
+                UI.Pause();
+            }
+
+            bool running = true;
+            while (running)
+            {
+                UI.Clear();
+                UI.Banner("MAIN MENU");
+                Console.WriteLine("  Records: " + mgr.Count + "    Undo steps available: " + mgr.UndoCount);
+                ShowStatusLine();
+                Console.WriteLine();
+                Console.WriteLine("  [1] View " + Lab.Name + " Layout");
+                Console.WriteLine("  [2] Add Equipment            (Create)");
+                Console.WriteLine("  [3] View All Equipment       (Retrieve)");
+                Console.WriteLine("  [4] Search Equipment         (Retrieve)");
+                Console.WriteLine("  [5] Update Equipment");
+                Console.WriteLine("  [6] Delete Equipment");
+                Console.WriteLine("  [7] Undo Last Change         (Stack)");
+                Console.WriteLine("  [8] Shortage Report");
+                Console.WriteLine("  [9] Bulk Add Equipment");
+                Console.WriteLine("  [0] Exit");
+                Console.WriteLine();
+
+                int choice = UI.ReadInt("Select an option: ", 0, 9);
+                try
+                {
+                    switch (choice)
+                    {
+                        case 1: ViewLayout(); break;
+                        case 2: AddEquipment(); break;
+                        case 3: ViewAll(); break;
+                        case 4: SearchEquipment(); break;
+                        case 5: UpdateEquipment(); break;
+                        case 6: DeleteEquipment(); break;
+                        case 7: UndoLast(); break;
+                        case 8: ShortageReport(); break;
+                        case 9: BulkAdd(); break;
+                        case 0: running = false; break;
+                    }
+                }
+                catch (InvalidOperationException ex) { UI.Error(ex.Message); UI.Pause(); }
+                catch (KeyNotFoundException ex) { UI.Error(ex.Message); UI.Pause(); }
+                catch (IOException ex) { UI.Error("File error: " + ex.Message); UI.Pause(); }
+                catch (UnauthorizedAccessException ex) { UI.Error("No permission to access the database file: " + ex.Message); UI.Pause(); }
+                catch (Exception ex) { UI.Error("Unexpected problem: " + ex.Message); UI.Pause(); }
+            }
+
+            UI.Clear();
+            UI.Info("All changes are saved. Goodbye!");
+        }
+
+        private static void ShowStatusLine()
+        {
+            string shortage = mgr.ShortageText();
+            int ready;
+            int incomplete = mgr.SeatIssues(out ready).Count;
+
+            if (shortage != null)
+                UI.Alert("  ALERT: insufficient equipment -> " + shortage + "  (see option 8)");
+            else if (incomplete > 0)
+                UI.Warn("  Enough equipment, but " + incomplete + " seat(s) are incomplete or faulty  (see option 8)");
+            else
+                UI.Info("  All " + Lab.Seats + " workstations are complete and working.");
+        }
+
+        private static void ShortageNotice()
+        {
+            string shortage = mgr.ShortageText();
+            if (shortage != null) UI.Alert("\nWarning - insufficient equipment: " + shortage + ".");
+        }
+
+        private static void ViewLayout()
+        {
+            UI.Clear();
+            UI.Banner(Lab.Name.ToUpper() + " LAYOUT");
+            UI.DrawLayout(mgr);
+            Console.WriteLine();
+            string input = UI.ReadText("Enter an asset tag or a seat (e.g. R2-C3) for details, or ENTER to go back: ", 20, true);
+            if (input.Length == 0) return;
+
+            Console.WriteLine();
+            Match m = Regex.Match(input, @"^R(\d+)-?C(\d+)$", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                int r = int.Parse(m.Groups[1].Value), c = int.Parse(m.Groups[2].Value);
+                if (!Lab.IsSeat(r, c)) { UI.Warn("That seat does not exist."); UI.Pause(); return; }
+                var items = mgr.ItemsAt(r, c);
+                if (items.Count == 0) UI.Warn("Nothing is assigned to seat R" + r + "-C" + c + ".");
+                else UI.PrintTable(items);
+            }
+            else
+            {
+                Equipment e = mgr.Get(input);
+                if (e == null) UI.Warn("No record found for '" + input + "'.");
+                else UI.PrintDetails(e);
+            }
+            UI.Pause();
+        }
+
+        private static void AddEquipment()
+        {
+            UI.Clear();
+            UI.Banner("ADD EQUIPMENT");
+            UI.DrawLayout(mgr);
+            Console.WriteLine();
+
+            string type = UI.ReadKind(null);
+            var eq = new Equipment { Type = type };
+
+            int counter = 0;
+            string suggestion = mgr.NextTag(Lab.Prefix(eq.Kind), ref counter);
+            string tag;
+            while (true)
+            {
+                tag = UI.ReadText("Asset Tag [" + suggestion + "]: ", 20, true).ToUpper();
+                if (tag.Length == 0) tag = suggestion;
+                if (mgr.Get(tag) == null) break;
+                UI.Warn("That asset tag already exists. Use a different one.");
+            }
+            eq.AssetTag = tag;
+            eq.Brand = UI.ReadText("Brand: ", 20);
+            eq.Model = UI.ReadText("Model: ", 25);
+            eq.Specs = UI.ReadText("Specs (e.g. i5/8GB/256GB): ", 40);
+            eq.Status = UI.ReadStatus(null);
+            AskSeat(eq, null);
+
+            mgr.Create(eq);
+            UI.Info("\nEquipment " + tag + " added and saved.");
+            ShortageNotice();
+            UI.Pause();
+        }
+
+        private static void AskSeat(Equipment eq, Equipment ignore)
+        {
+            if (eq.Kind == ItemKind.Other)
+            {
+                eq.Row = 0; eq.Col = 0;
+                Console.WriteLine("This type is not assigned to a workstation seat.");
+                return;
+            }
+
+            Console.WriteLine("Seat position in " + Lab.Name + " (enter 0 for Row to leave it unassigned).");
+            while (true)
+            {
+                int r = UI.ReadInt("  Row (0-" + Lab.Rows + "): ", 0, Lab.Rows);
+                int c = 0;
+                if (r != 0) c = UI.ReadInt("  Column (1-" + Lab.Cols + "): ", 1, Lab.Cols);
+
+                if (r != 0 && !Lab.IsSeat(r, c))
+                {
+                    UI.Warn("R" + r + "-C" + c + " is not a seat. The lab has " + Lab.Seats + " seats.");
+                    continue;
+                }
+                if (mgr.IsSlotFree(r, c, ignore, eq.Kind)) { eq.Row = r; eq.Col = c; return; }
+                UI.Warn("Seat R" + r + "-C" + c + " already has a " + Lab.Label(eq.Kind) + ". Choose another.");
+            }
+        }
+
+        private static void BulkAdd()
+        {
+            UI.Clear();
+            UI.Banner("BULK ADD");
+            Console.WriteLine("Add many identical items at once (same brand, model, specs, status).");
+            Console.WriteLine("Asset tags are generated automatically.\n");
+
+            string type = UI.ReadKind(null);
+            ItemKind kind = Lab.Classify(type);
+            string brand = UI.ReadText("Brand: ", 20);
+            string model = UI.ReadText("Model: ", 25);
+            string specs = UI.ReadText("Specs: ", 40);
+            string status = UI.ReadStatus(null);
+            int qty = UI.ReadInt("Quantity (1-200): ", 1, 200);
+
+            List<int[]> seats = new List<int[]>();
+            if (kind != ItemKind.Other && UI.Confirm("Auto-assign to seats that have no " + Lab.Label(kind) + " yet?"))
+                seats = mgr.SeatsLacking(kind);
+
+            var items = new List<Equipment>();
+            int counter = 0;
+            string prefix = Lab.Prefix(kind);
+            for (int i = 0; i < qty; i++)
+            {
+                var eq = new Equipment
+                {
+                    AssetTag = mgr.NextTag(prefix, ref counter),
+                    Type = type, Brand = brand, Model = model, Specs = specs, Status = status
+                };
+                if (i < seats.Count) { eq.Row = seats[i][0]; eq.Col = seats[i][1]; }
+                items.Add(eq);
+            }
+
+            int placed = Math.Min(qty, seats.Count);
+            Console.WriteLine();
+            Console.WriteLine("Ready to add " + qty + " x " + type + " (" + items[0].AssetTag + " to " + items[items.Count - 1].AssetTag + "), "
+                + placed + " assigned to seats, " + (qty - placed) + " unassigned.");
+            if (!UI.Confirm("Save these records?")) { UI.Warn("Bulk add cancelled."); UI.Pause(); return; }
+
+            mgr.CreateMany(items);
+            UI.Info("\n" + qty + " item(s) added and saved. (Undo removes the whole batch.)");
+            ShortageNotice();
+            UI.Pause();
+        }
+
+        private static void ViewAll()
+        {
+            UI.Clear();
+            UI.Banner("ALL EQUIPMENT");
+            UI.PrintTable(mgr.All);
+            UI.Pause();
+        }
+
+        private static void SearchEquipment()
+        {
+            UI.Clear();
+            UI.Banner("SEARCH");
+            Console.WriteLine("Type an exact asset tag for an instant lookup, or any keyword");
+            Console.WriteLine("(brand, type, model, specs, status) to scan the list.\n");
+            string key = UI.ReadText("Search: ", 40);
+
+            Equipment exact = mgr.Get(key);
+            Console.WriteLine();
+            if (exact != null)
+            {
+                UI.Info("Exact match found:");
+                UI.PrintDetails(exact);
+            }
+            else
+            {
+                var results = mgr.Search(key);
+                if (results.Count == 0) UI.Warn("No equipment matches '" + key + "'.");
+                else UI.PrintTable(results);
+            }
+            UI.Pause();
+        }
+
+        private static void UpdateEquipment()
+        {
+            UI.Clear();
+            UI.Banner("UPDATE EQUIPMENT");
+            string tag = UI.ReadText("Asset Tag to update: ", 20);
+            Equipment cur = mgr.Get(tag);
+            if (cur == null) { UI.Warn("No record found for '" + tag + "'."); UI.Pause(); return; }
+
+            Console.WriteLine();
+            UI.PrintDetails(cur);
+            Console.WriteLine("\nPress ENTER on any field to keep its current value.\n");
+
+            var n = cur.Clone();
+            string s;
+            n.Type = UI.ReadKind(cur.Type);
+            s = UI.ReadText("Brand [" + cur.Brand + "]: ", 20, true); if (s.Length > 0) n.Brand = s;
+            s = UI.ReadText("Model [" + cur.Model + "]: ", 25, true); if (s.Length > 0) n.Model = s;
+            s = UI.ReadText("Specs [" + cur.Specs + "]: ", 40, true); if (s.Length > 0) n.Specs = s;
+            n.Status = UI.ReadStatus(cur.Status);
+
+            if (n.Kind == ItemKind.Other)
+            {
+                n.Row = 0; n.Col = 0;
+            }
+            else if (UI.Confirm("Change seat position? (currently " + UI.SeatText(cur) + ")"))
+            {
+                UI.DrawLayout(mgr);
+                AskSeat(n, cur);
+            }
+
+            if (!UI.Confirm("Save these changes?")) { UI.Warn("Update cancelled."); UI.Pause(); return; }
+            mgr.Update(cur.AssetTag, n);
+            UI.Info("\nRecord updated and saved.");
+            ShortageNotice();
+            UI.Pause();
+        }
+
+        private static void DeleteEquipment()
+        {
+            UI.Clear();
+            UI.Banner("DELETE EQUIPMENT");
+            string tag = UI.ReadText("Asset Tag to delete: ", 20);
+            Equipment cur = mgr.Get(tag);
+            if (cur == null) { UI.Warn("No record found for '" + tag + "'."); UI.Pause(); return; }
+
+            Console.WriteLine();
+            UI.PrintDetails(cur);
+            Console.WriteLine();
+            if (!UI.Confirm("Really delete this record?")) { UI.Warn("Delete cancelled."); UI.Pause(); return; }
+            mgr.Delete(cur.AssetTag);
+            UI.Info("\nRecord deleted. (You can restore it with Undo.)");
+            ShortageNotice();
+            UI.Pause();
+        }
+
+        private static void UndoLast()
+        {
+            UI.Clear();
+            UI.Banner("UNDO");
+            if (mgr.UndoCount == 0) { UI.Warn("Nothing to undo."); UI.Pause(); return; }
+            UI.Info(mgr.Undo());
+            ShortageNotice();
+            UI.Pause();
+        }
+
+        private static void ShortageReport()
+        {
+            UI.Clear();
+            UI.Banner("SHORTAGE REPORT");
+            Console.WriteLine();
+            UI.PrintShortageReport(mgr);
+            UI.Pause();
+        }
+    }
+}
